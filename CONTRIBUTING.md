@@ -13,7 +13,7 @@ Requirements: Node.js 20 and Corepack (it provides the Yarn version pinned in
 ```bash
 corepack enable
 yarn install
-yarn verify    # type check, translation keys, repository rules, production build
+yarn verify    # type check, translation keys, repository rules, unit tests, production build
 ```
 
 The same checks run in GitHub Actions on every pull request. A pull request
@@ -69,7 +69,7 @@ you changed). A maintainer tests it before the release.
   StorageClasses, cluster URLs or tokens in code or docs. Read live cluster state
   and let the user choose.
 - **Never take down the cluster network:** the interface chain that carries `br-ex` must never be bridged, changed or removed.
-- **Shared NICs:** adding a NIC to a bridge (or removing it) re-activates it on every node, which tears down its VLAN interfaces (ODF, br-ex) and the macvlan interfaces inside pods. Keep the shared-NIC detection, the confirmation and the one-node-at-a-time (`maxUnavailable: 1`) policies.
+- **Shared NICs:** adding a NIC to a bridge (or removing it) re-activates it on every node, which tears down its VLAN interfaces (ODF, br-ex) and the macvlan interfaces inside pods. Keep the shared-NIC detection, the confirmation, the port hard blocks (br-ex, bond members, ports of other bridges, the primary default route) and the one-node-at-a-time (`maxUnavailable: 1`) policies.
 - Never change a NIC's own settings (MTU, addresses); changes apply only to what the user selected.
 - **Wording:** this is a community project; do not describe it as official Red Hat software.
 - [AGENTS.md](AGENTS.md) describes the design in detail. It is also the guide
