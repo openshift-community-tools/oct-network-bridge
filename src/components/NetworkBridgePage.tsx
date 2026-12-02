@@ -66,8 +66,11 @@ import {
 import { AffectedPod, findPodsOnNads, restartPodsOneByOne } from '../utils/pod-restart';
 import {
   NNCP_MAX_UNAVAILABLE,
-  NadLite,
   existingInterfaceNodes,
+  portAddressWarning,
+  portBlockIssues,
+  portBlocks,
+  portBlocksForNics,
   portUses,
   summarizePortUses,
   BridgeIpv4Config,
@@ -88,6 +91,7 @@ import {
   NodeNetworkStateKind,
   OvnBridgeMapping,
   buildBridgeNncp,
+  bridgeToolLabels,
   buildMcpNicGroups,
   canSelectMcpWith,
   collectUsedBridgeNames,
@@ -95,9 +99,11 @@ import {
   getK8sErrorMessage,
   isForbiddenError,
   isMissingCrdError,
+  nmstateStatus,
   isControlPlaneMcp,
   layoutNicsForNodes,
-  MTU_JUMBO,
+  matchExpressionsWarning,
+  jumboSupport,
   MTU_MAX,
   MTU_MIN,
   portMtuLimit,
@@ -109,25 +115,32 @@ import {
   nncpFailMessage,
   physicalNicsFromNns,
   planBridgeRemoval,
+  removePlanChanged,
   planNncpTargets,
   sanitizeK8sName,
   sleep,
   suggestBridgeName,
   validateBridgeName,
   validateIpv4,
+  validateOvnMappings,
   validateVlanId,
 } from '../utils/network-bridge';
 import {
+  ConfigNetworkLite,
+  OperatorNetworkLite,
   checkNodeAddresses,
+  clusterRangesFrom,
   fillSequentialAddresses,
   isIpv4,
   perNodeTargets,
   selectTargetNodes,
 } from '../utils/node-ipv4';
+import { NadLite, nadsByHostInterface } from '../utils/node-net';
 import { toYaml } from '../utils/yaml';
 import dashboardLogger from '../utils/logger';
 import CommunityDisclaimer from './CommunityDisclaimer';
 import NmstateSetup, { useNmstateMissing } from './NmstateSetup';
+import { CustomResourceDefinitionModel, NNS_CRD } from '../utils/nmstate-install';
 
 import './network-bridge.css';
 
@@ -201,6 +214,25 @@ const NetworkBridgePage: FC = () => {
     isList: true,
   });
   const nads = useMemo(() => ((nadList || []) as unknown as NadLite[]), [nadList]);
+  const nadsByHost = useMemo(() => nadsByHostInterface(nads), [nads]);
+  // The cluster's pod, service and OVN-Kubernetes ranges, for static addresses.
+  // Unreadable: OVN-Kubernetes defaults, no pod/service network check.
+  const [operatorNetwork] = useK8sWatchResource<K8sResourceCommon>({
+    groupVersionKind: { group: 'operator.openshift.io', version: 'v1', kind: 'Network' },
+    name: 'cluster',
+  });
+  const [configNetwork] = useK8sWatchResource<K8sResourceCommon>({
+    groupVersionKind: { group: 'config.openshift.io', version: 'v1', kind: 'Network' },
+    name: 'cluster',
+  });
+  const clusterRanges = useMemo(
+    () =>
+      clusterRangesFrom(
+        operatorNetwork as unknown as OperatorNetworkLite,
+        configNetwork as unknown as ConfigNetworkLite,
+      ),
+    [operatorNetwork, configNetwork],
+  );
 
   /* ---- form state ---- */
   const [selectedMcpNames, setSelectedMcpNames] = useState<string[]>([]);
@@ -237,6 +269,8 @@ const NetworkBridgePage: FC = () => {
   const [allowSharedRemove, setAllowSharedRemove] = useState(false);
   /** NADs whose pods lost their interfaces in the last whole-NIC change (offer restarts). */
   const [affectedNads, setAffectedNads] = useState<string[]>([]);
+  /** Nodes that change reconfigured: only pods there lost their interfaces. */
+  const [affectedNodes, setAffectedNodes] = useState<string[]>([]);
   const [affectedPods, setAffectedPods] = useState<AffectedPod[] | null>(null);
   const [restarting, setRestarting] = useState(false);
   const [restartMessage, setRestartMessage] = useState('');
@@ -244,6 +278,8 @@ const NetworkBridgePage: FC = () => {
   const [removing, setRemoving] = useState(false);
   const [removePhase, setRemovePhase] = useState('');
   const [removeError, setRemoveError] = useState<string | null>(null);
+  /** The remove plan changed after the dialog opened: not an error, the user reviews and confirms again. */
+  const [removePlanNotice, setRemovePlanNotice] = useState<string | null>(null);
   const [removeSuccess, setRemoveSuccess] = useState<string | null>(null);
 
   /* ---- derived ---- */
@@ -361,14 +397,29 @@ const NetworkBridgePage: FC = () => {
   const vlanPort = enableVlan && vlanId ? `${selectedPort}.${parseInt(vlanId, 10)}` : '';
   /** Whole-NIC port used by other networks (VLAN interfaces, br-ex, macvlan/ipvlan NADs). */
   const portShares = useMemo(
-    () => (selectedPort && !vlanPort ? portUses(nns, selectedPort, targetNodeNames, nads) : []),
-    [nns, selectedPort, vlanPort, targetNodeNames, nads],
+    () => (selectedPort && !vlanPort ? portUses(nns, [selectedPort], targetNodeNames, nadsByHost) : []),
+    [nns, selectedPort, vlanPort, targetNodeNames, nadsByHost],
   );
   const portShareSummary = useMemo(() => summarizePortUses(portShares), [portShares]);
   /** A VLAN interface with the requested tag already exists (e.g. ODF's): bridging it is just as disruptive. */
   const vlanPortTakenOn = useMemo(
     () => (selectedPort && vlanPort ? existingInterfaceNodes(nns, vlanPort, targetNodeNames) : []),
     [nns, selectedPort, vlanPort, targetNodeNames],
+  );
+  /** Hard blocks per NIC on the targeted nodes (bond member, other bridge, br-ex, primary default route). */
+  const nicBlocks = useMemo(
+    () => portBlocksForNics(nns, layoutNics.map((nic) => nic.name), targetNodeNames),
+    [layoutNics, nns, targetNodeNames],
+  );
+  const selectedPortBlocks = useMemo(
+    () => portBlocks(nns, selectedPort, targetNodeNames),
+    [nns, selectedPort, targetNodeNames],
+  );
+  /** The whole NIC cannot be bridged (a VLAN interface on it may still be). */
+  const wholeNicBlocked = selectedPortBlocks.length > 0;
+  const selectedPortAddress = useMemo(
+    () => portAddressWarning(nns, selectedPort, targetNodeNames),
+    [nns, selectedPort, targetNodeNames],
   );
   useEffect(() => setAllowSharedPort(false), [selectedPort, vlanPort]);
 
@@ -384,6 +435,14 @@ const NetworkBridgePage: FC = () => {
   const mtuApplies = bridgeType === 'linux-bridge' || Boolean(vlanPort);
 
   /* ---- plan / validation ---- */
+  const ovnMappingIssues = useMemo(
+    () =>
+      bridgeType === 'ovs-bridge'
+        ? validateOvnMappings({ mappings: ovnMappings, bridgeName, nnsList: nns, nodeNames: targetNodeNames })
+        : [],
+    [bridgeType, ovnMappings, bridgeName, nns, targetNodeNames],
+  );
+
   const plan = useMemo(() => {
     const issues: { key: string; values?: Record<string, string> }[] = [];
     const warnings: { key: string; values?: Record<string, string> }[] = [];
@@ -409,6 +468,7 @@ const NetworkBridgePage: FC = () => {
         gateway: ipv4.gateway,
         nns,
         targetInterface: bridgeName.trim(),
+        clusterRanges,
       });
       issues.push(...addressCheck.issues);
       warnings.push(...addressCheck.warnings);
@@ -417,7 +477,8 @@ const NetworkBridgePage: FC = () => {
       if (ipv4Issue) issues.push(ipv4Issue);
     }
 
-    if (enableVlan && vlanId) {
+    if (enableVlan) {
+      // An empty VLAN ID would silently bridge the whole NIC.
       const vlanIssue = validateVlanId(vlanId);
       if (vlanIssue) issues.push(vlanIssue);
     }
@@ -429,12 +490,16 @@ const NetworkBridgePage: FC = () => {
 
     if (bridgeName.trim() && usedBridgeNames.has(bridgeName.trim()) && !created.policyNames.length) {
       issues.push({
-        key: 'Bridge name {{name}} already exists. Pick another name.',
+        key: 'An interface named {{name}} already exists on the targeted nodes or in a policy for them. Pick another name.',
         values: { name: bridgeName.trim() },
       });
     }
 
-    if (portShares.length > 0 && !allowSharedPort) {
+    // Hard blocks: refused here even if the UI let the port through.
+    const blockIssues = portBlockIssues(selectedPortBlocks, Boolean(vlanPort));
+    issues.push(...blockIssues);
+    if (!vlanPort && blockIssues.length === 0 && selectedPortAddress) warnings.push(selectedPortAddress);
+    if (blockIssues.length === 0 && portShares.length > 0 && !allowSharedPort) {
       issues.push({
         key: '{{port}} also carries other networks. Use a VLAN interface for the bridge, or confirm bridging the whole NIC below.',
         values: { port: selectedPort },
@@ -447,18 +512,15 @@ const NetworkBridgePage: FC = () => {
       });
     }
 
-    if (bridgeType === 'ovs-bridge') {
-      const validMappings = ovnMappings.filter((m) => m.localnet.trim());
-      if (validMappings.length === 0) {
-        issues.push({ key: 'At least one OVN bridge mapping with a localnet name is required for OVS bridges' });
-      }
-    }
+    issues.push(...ovnMappingIssues);
 
     if (selectedGroups.some(isControlPlaneMcp)) {
       warnings.push({
         key: 'Creating bridges on control-plane nodes can disrupt cluster networking if you select the primary interface.',
       });
     }
+    const expressionsWarning = matchExpressionsWarning(selectedGroups);
+    if (expressionsWarning) warnings.push(expressionsWarning);
 
     if (issues.length > 0) {
       return { policies: [] as NncpResource[], issues, warnings, targetNodeNames };
@@ -521,15 +583,19 @@ const NetworkBridgePage: FC = () => {
     mcastSnooping,
     allowExtraPatchPorts,
     ovnMappings,
+    ovnMappingIssues,
     ipv4,
     targetNodeNames,
     perNodeMode,
     nodeAddresses,
     nns,
+    clusterRanges,
     usedBridgeNames,
     created.policyNames.length,
     portShares,
     allowSharedPort,
+    selectedPortBlocks,
+    selectedPortAddress,
     vlanPortTakenOn,
     vlanPort,
     mtu,
@@ -544,18 +610,17 @@ const NetworkBridgePage: FC = () => {
       .join('---\n');
   }, [plan.policies]);
 
-  const removePlanPreview = useMemo<BridgeRemovePlan | null>(() => {
-    if (!removeTarget) return null;
-    return planBridgeRemoval({
-      item: removeTarget,
-      selectedGroups,
-      nodes,
-      nnsList: nns,
-      nncps,
-      scopeNodeNames,
-      nads,
-    });
-  }, [removeTarget, selectedGroups, nodes, nns, nncps, scopeNodeNames, nads]);
+  // What the Remove dialog shows, planned once when it opens (requestRemove).
+  // During removal the policies change, and a live plan would drop lines such
+  // as "Also removes the VLAN interface..." halfway through.
+  const [removePlanPreview, setRemovePlanPreview] = useState<BridgeRemovePlan | null>(null);
+  // Latest inputs, so a plan made after an await uses the current cluster state.
+  const removeInputs = useRef({ selectedGroups, nodes, nnsList: nns, nncps, scopeNodeNames, nads });
+  removeInputs.current = { selectedGroups, nodes, nnsList: nns, nncps, scopeNodeNames, nads };
+  const planRemoval = useCallback(
+    (item: BridgeInventoryItem) => planBridgeRemoval({ item, ...removeInputs.current }),
+    [],
+  );
   const removeShareSummary = useMemo(
     () => summarizePortUses(removePlanPreview?.sharedPorts || []),
     [removePlanPreview],
@@ -595,10 +660,10 @@ const NetworkBridgePage: FC = () => {
   };
 
   /* ---- restart pods that lost their Multus interfaces ---- */
-  const loadAffectedPods = useCallback(async (nadNames: string[]) => {
+  const loadAffectedPods = useCallback(async (nadNames: string[], nodeNames: string[]) => {
     setRestartError(null);
     try {
-      setAffectedPods(await findPodsOnNads(nadNames));
+      setAffectedPods(await findPodsOnNads(nadNames, nodeNames));
     } catch (err) {
       setRestartError(getK8sErrorMessage(err));
     }
@@ -701,7 +766,8 @@ const NetworkBridgePage: FC = () => {
       if (portShareSummary.nads.length > 0) {
         // Whole-NIC bridge on a shared NIC (confirmed): those pods lose their interfaces.
         setAffectedNads(portShareSummary.nads);
-        void loadAffectedPods(portShareSummary.nads);
+        setAffectedNodes(plan.targetNodeNames);
+        void loadAffectedPods(portShareSummary.nads, plan.targetNodeNames);
       }
     } catch (err) {
       const msg = getK8sErrorMessage(err);
@@ -721,6 +787,7 @@ const NetworkBridgePage: FC = () => {
   }, [
     plan.policies,
     plan.issues.length,
+    plan.targetNodeNames,
     bridgeName,
     bridgeType,
     selectedPort,
@@ -745,27 +812,33 @@ const NetworkBridgePage: FC = () => {
     if (removing) return;
     setRemoveTarget(null);
     setRemoveError(null);
+    setRemovePlanNotice(null);
     setAllowSharedRemove(false);
   }, [removing]);
 
 
   const handleRemove = useCallback(
     async (item: BridgeInventoryItem) => {
-      const removalPlan = planBridgeRemoval({
-        item,
-        selectedGroups,
-        nodes,
-        nnsList: nns,
-        nncps,
-        scopeNodeNames,
-        nads,
-      });
+      const removalPlan = planRemoval(item);
+      setRemovePlanNotice(null);
       if (removalPlan.issues.length > 0) {
         const msg = removalPlan.issues.map((issue) => t(issue.key, issue.values)).join(' ');
         dashboardLogger.warn(LOG_ACTION, 'Remove blocked', msg);
+        setRemovePlanPreview(removalPlan);
         setRemoveError(msg);
         return;
       }
+      // The dialog's consent and lines come from the plan made when it opened.
+      // If the cluster changed since, show the new plan and ask again.
+      if (removePlanChanged(removePlanPreview, removalPlan)) {
+        dashboardLogger.warn(LOG_ACTION, 'Remove plan changed', item.name);
+        setRemovePlanPreview(removalPlan);
+        setAllowSharedRemove(false);
+        setRemoveError(null);
+        setRemovePlanNotice(t('What Remove would do has changed since this dialog opened. Review it and confirm again.'));
+        return;
+      }
+      if (removalPlan.sharedPorts.length > 0 && !allowSharedRemove) return;
 
       setRemoving(true);
       setRemoveError(null);
@@ -791,11 +864,13 @@ const NetworkBridgePage: FC = () => {
               model: NodeNetworkConfigurationPolicyModel,
               data: {
                 ...current,
+                // Policies from older versions get the extension label too.
+                metadata: { ...current.metadata, labels: { ...(current.metadata.labels || {}), ...bridgeToolLabels() } },
                 spec: {
                   ...(current.spec || {}),
                   nodeSelector: current.spec?.nodeSelector || {},
                   maxUnavailable: NNCP_MAX_UNAVAILABLE,
-                  desiredState: removalPlan.desiredState,
+                  desiredState: removalPlan.patchDesiredStates[name] || removalPlan.desiredState,
                 },
               } as unknown as K8sResourceCommon,
             })) as NncpKind;
@@ -847,7 +922,8 @@ const NetworkBridgePage: FC = () => {
         const nadNames = summarizePortUses(removalPlan.sharedPorts).nads;
         if (nadNames.length > 0) {
           setAffectedNads(nadNames);
-          void loadAffectedPods(nadNames);
+          setAffectedNodes(removalPlan.targetNodeNames);
+          void loadAffectedPods(nadNames, removalPlan.targetNodeNames);
         }
         setRemoveTarget(null);
         setAllowSharedRemove(false);
@@ -856,21 +932,40 @@ const NetworkBridgePage: FC = () => {
         const msg = getK8sErrorMessage(err);
         dashboardLogger.error(LOG_ACTION, 'Remove failed', msg);
         setRemoveError(msg);
+        // Part of the removal may have happened: show what a retry would do.
+        setRemovePlanPreview(planRemoval(item));
       } finally {
         setRemoving(false);
       }
     },
-    [selectedGroups, nodes, nns, nncps, scopeNodeNames, nads, t, waitForNncpApply, loadAffectedPods],
+    [planRemoval, removePlanPreview, allowSharedRemove, t, waitForNncpApply, loadAffectedPods],
   );
 
-  const requestRemove = useCallback((item: BridgeInventoryItem) => {
-    setRemoveTarget(item);
-    setRemoveError(null);
-    setRemoveSuccess(null);
-  }, []);
+  const requestRemove = useCallback(
+    (item: BridgeInventoryItem) => {
+      setRemovePlanPreview(planRemoval(item));
+      setRemoveTarget(item);
+      setRemoveError(null);
+      setRemovePlanNotice(null);
+      setRemoveSuccess(null);
+    },
+    [planRemoval],
+  );
 
   /* ---- loading ---- */
   const nmstateMissing = useNmstateMissing();
+  // Same CRD watch as useNmstateMissing (the SDK shares it): is the CRD there?
+  const [nnsCrd] = useK8sWatchResource<K8sResourceCommon>({
+    groupVersionKind: {
+      group: CustomResourceDefinitionModel.apiGroup,
+      version: CustomResourceDefinitionModel.apiVersion,
+      kind: CustomResourceDefinitionModel.kind,
+    },
+    name: NNS_CRD,
+  });
+  const nmstate = nmstateStatus(nnsError, nmstateMissing, Boolean(nnsCrd?.metadata?.name));
+  // NMState's CRDs are not installed: the page shows the install screen.
+  const nmstateAbsent = nmstate === 'absent';
   const nnsReady = nnsLoaded || Boolean(nnsError) || nmstateMissing;
   const nodesReady = nodesLoaded || Boolean(nodesError);
   const mcpsReady = mcpsLoaded || Boolean(mcpError);
@@ -947,8 +1042,18 @@ const NetworkBridgePage: FC = () => {
       );
     }
 
-    if (nmstateMissing || (nnsError && isMissingCrdError(nnsError))) {
+    if (nmstateAbsent) {
       return <NmstateSetup missing />;
+    }
+    if (nmstate === 'reload') {
+      return (
+        <Alert variant="info" title={t('NMState is installed; reload the console to finish')} isInline>
+          {t('The console has not registered the NMState resource types yet.')}{' '}
+          <Button variant="link" isInline onClick={() => window.location.reload()}>
+            {t('Reload')}
+          </Button>
+        </Alert>
+      );
     }
     if (nnsError && isForbiddenError(nnsError)) {
       return (
@@ -1030,7 +1135,7 @@ const NetworkBridgePage: FC = () => {
             </StackItem>
           )}
 
-          {nncpError && (
+          {nncpError && nmstate === 'ok' && (
             <StackItem>
               <Alert variant="warning" title={t('Could not list existing network policies')} isInline>
                 {t('Bridge name uniqueness against existing policies cannot be checked.')} {getK8sErrorMessage(nncpError)}
@@ -1278,7 +1383,7 @@ const NetworkBridgePage: FC = () => {
                       >
                         {t('Restart affected pods')}
                       </Button>{' '}
-                      <Button variant="link" onClick={() => void loadAffectedPods(affectedNads)} isDisabled={restarting}>
+                      <Button variant="link" onClick={() => void loadAffectedPods(affectedNads, affectedNodes)} isDisabled={restarting}>
                         {t('Refresh list')}
                       </Button>{' '}
                       <Button
@@ -1351,6 +1456,9 @@ const NetworkBridgePage: FC = () => {
                             <Tbody>
                               {layoutNics.map((nic) => {
                                 const enslaved = enslavedLabel(nic);
+                                const blocks = nicBlocks.get(nic.name) || [];
+                                /** Not even a VLAN interface on it can be bridged. */
+                                const unusable = blocks.some((b) => !b.vlanOk);
                                 return (
                                   <Tr key={nic.name}>
                                     <Td>
@@ -1358,6 +1466,7 @@ const NetworkBridgePage: FC = () => {
                                         id={`netbridge-port-${nic.name}`}
                                         name="netbridge-port"
                                         isChecked={selectedPort === nic.name}
+                                        isDisabled={unusable}
                                         onChange={() => {
                                           setSelectedPort(nic.name);
                                           clearCreated();
@@ -1368,6 +1477,15 @@ const NetworkBridgePage: FC = () => {
                                     <Td dataLabel={t('Interface')}>
                                       {nic.name}
                                       {enslaved && <div className="netbridge-enslaved">{enslaved}</div>}
+                                      {blocks.length > 0 && (
+                                        <div className="netbridge-enslaved">
+                                          <Tooltip content={blocks.map((b) => t(b.message.key, b.message.values)).join(' ')}>
+                                            <Label isCompact color={unusable ? 'red' : 'orange'} tabIndex={0}>
+                                              {unusable ? t('Cannot be bridged') : t('VLAN interface only')}
+                                            </Label>
+                                          </Tooltip>
+                                        </div>
+                                      )}
                                     </Td>
                                     <Td dataLabel={t('Type')}>
                                       <Label isCompact color={nic.type === 'bond' ? 'blue' : 'grey'}>
@@ -1464,15 +1582,23 @@ const NetworkBridgePage: FC = () => {
                                   limit: portMtu.limit ? String(portMtu.limit) : '—',
                                 })}
                               </HelperTextItem>
-                            ) : portMtu.limit === undefined ? (
+                            ) : jumboSupport(portMtu.limit) === 'unknown' ? (
                               <HelperTextItem>
                                 {t('NMState reports no MTU for {{port}}; 1500 is the safe default.', { port: selectedPort })}
                               </HelperTextItem>
-                            ) : portMtu.limit >= MTU_JUMBO ? (
+                            ) : jumboSupport(portMtu.limit) === 'full' ? (
                               <HelperTextItem variant={mtu === suggestedMtu ? 'success' : 'default'}>
                                 {t('{{port}} runs at MTU {{limit}} on every targeted node, so jumbo frames (9000) are suggested.', {
                                   port: selectedPort,
                                   limit: String(portMtu.limit),
+                                })}
+                              </HelperTextItem>
+                            ) : jumboSupport(portMtu.limit) === 'partial' ? (
+                              <HelperTextItem variant={mtu === suggestedMtu ? 'success' : 'default'}>
+                                {t('Jumbo frames up to MTU {{limit}}: {{port}} runs below 9000 on {{nodes}}, so {{limit}} is suggested. This tool does not change NIC settings; raise the NIC MTU first to use 9000.', {
+                                  port: selectedPort,
+                                  limit: String(portMtu.limit),
+                                  nodes: portMtu.lowNodes.join(', '),
                                 })}
                               </HelperTextItem>
                             ) : (
@@ -1547,6 +1673,11 @@ const NetworkBridgePage: FC = () => {
                             <TextInput
                               aria-label={t('Localnet name')}
                               placeholder={t('localnet name')}
+                              validated={
+                                ovnMappingIssues.some((i) => mapping.localnet.trim() && i.values?.localnet === mapping.localnet.trim())
+                                  ? 'error'
+                                  : 'default'
+                              }
                               value={mapping.localnet}
                               onChange={(_event, value) => {
                                 const updated = [...ovnMappings];
@@ -1579,7 +1710,7 @@ const NetworkBridgePage: FC = () => {
                         <FormHelperText>
                           <HelperText>
                             <HelperTextItem>
-                              {t('Map localnet names to this OVS bridge for OVN networking. At least one mapping is required.')}
+                              {t('Map localnet names to this OVS bridge for OVN networking. At least one mapping is required. Use a new name: physnet (the cluster network) and localnets already mapped on the targeted nodes are refused.')}
                             </HelperTextItem>
                           </HelperText>
                         </FormHelperText>
@@ -1761,14 +1892,16 @@ const NetworkBridgePage: FC = () => {
                                 {t('Use a VLAN interface instead')}
                               </Button>
                             </StackItem>
-                            <StackItem>
-                              <Checkbox
-                                id="netbridge-allow-shared-port"
-                                isChecked={allowSharedPort}
-                                onChange={(_e, checked) => setAllowSharedPort(Boolean(checked))}
-                                label={t('Bridge the whole NIC anyway. I understand the networks listed above go down on each node while it is applied, and the affected pods must be restarted afterwards.')}
-                              />
-                            </StackItem>
+                            {!wholeNicBlocked && (
+                              <StackItem>
+                                <Checkbox
+                                  id="netbridge-allow-shared-port"
+                                  isChecked={allowSharedPort}
+                                  onChange={(_e, checked) => setAllowSharedPort(Boolean(checked))}
+                                  label={t('Bridge the whole NIC anyway. I understand the networks listed above go down on each node while it is applied, and the affected pods must be restarted afterwards.')}
+                                />
+                              </StackItem>
+                            )}
                           </Stack>
                         </Alert>
                       </StackItem>
@@ -1944,7 +2077,7 @@ const NetworkBridgePage: FC = () => {
                 </StackItem>
               ))}
               {removePlanPreview?.warnings.map((w) => (
-                <StackItem key={w.key}>
+                <StackItem key={w.key + JSON.stringify(w.values || {})}>
                   <Alert variant="warning" isInline title={t(w.key, w.values)} />
                 </StackItem>
               ))}
@@ -1972,6 +2105,20 @@ const NetworkBridgePage: FC = () => {
                   </Alert>
                 </StackItem>
               )}
+              {removePlanPreview && removePlanPreview.cleanupInterfaces.length > 0 && (
+                <StackItem>
+                  {t('Also removes the VLAN interface {{names}} that Network Bridge created for this bridge.', {
+                    names: removePlanPreview.cleanupInterfaces.join(', '),
+                  })}
+                </StackItem>
+              )}
+              {removePlanPreview && removePlanPreview.cleanupLocalnets.length > 0 && (
+                <StackItem>
+                  {t('Also removes the OVN bridge mapping {{localnets}} that Network Bridge created for this bridge.', {
+                    localnets: removePlanPreview.cleanupLocalnets.join(', '),
+                  })}
+                </StackItem>
+              )}
               <StackItem>
                 {removeTarget.nncpAlreadyAbsent && !removeTarget.inNns
                   ? t('Bridge {{name}} is already absent on the nodes. Delete the leftover policy {{policies}}?', {
@@ -1985,6 +2132,13 @@ const NetworkBridgePage: FC = () => {
               {removePhase && removing && (
                 <StackItem>
                   <Alert variant="info" isInline title={removePhase} />
+                </StackItem>
+              )}
+              {removePlanNotice && (
+                <StackItem>
+                  <Alert variant="warning" isInline title={t('Review the changes and confirm again')}>
+                    {removePlanNotice}
+                  </Alert>
                 </StackItem>
               )}
               {removeError && (

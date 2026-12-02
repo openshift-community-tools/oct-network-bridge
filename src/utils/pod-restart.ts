@@ -1,8 +1,10 @@
 /**
  * Restart the pods whose Multus networks sat on a NIC that was just
  * re-activated (bridge added/removed): their macvlan/ipvlan interfaces are gone
- * and only a new pod gets new ones. One pod at a time, waiting for its owner to
- * be fully Ready again; Ceph monitors first so quorum is never lost.
+ * and only a new pod gets new ones. Only pods on the nodes that were
+ * reconfigured; pods on the same networks elsewhere are untouched. One pod at
+ * a time, waiting for its owner to be fully Ready again; Ceph monitors first
+ * so quorum is never lost.
  */
 import { K8sResourceCommon, k8sDelete, k8sGet, k8sListItems } from '@openshift-console/dynamic-plugin-sdk';
 
@@ -10,8 +12,9 @@ import { DaemonSetModel, PodModel, ReplicaSetModel, StatefulSetModel } from './k
 
 type OwnerRef = { kind?: string; name?: string };
 
-type PodKind = K8sResourceCommon & {
+export type PodKind = K8sResourceCommon & {
   metadata: K8sResourceCommon['metadata'] & { name: string; namespace: string; ownerReferences?: OwnerRef[] };
+  spec?: { nodeName?: string };
   status?: { phase?: string };
 };
 
@@ -32,14 +35,21 @@ function rank(p: AffectedPod): number {
   return 2;
 }
 
-/** Running pods attached to any of the given NADs (namespace/name). */
-export async function findPodsOnNads(nads: string[]): Promise<AffectedPod[]> {
-  if (nads.length === 0) return [];
-  const want = new Set(nads);
+/** Running pods on the given nodes attached to any of the given NADs (namespace/name). */
+export async function findPodsOnNads(nads: string[], nodeNames: string[]): Promise<AffectedPod[]> {
+  if (nads.length === 0 || nodeNames.length === 0) return [];
   const pods = (await k8sListItems({ model: PodModel, queryParams: {} })) as PodKind[];
+  return podsOnNads(pods, nads, nodeNames);
+}
+
+/** The pods of `pods` that {@link findPodsOnNads} returns, in restart order. */
+export function podsOnNads(pods: PodKind[], nads: string[], nodeNames: string[]): AffectedPod[] {
+  const want = new Set(nads);
+  const onNodes = new Set(nodeNames);
   const out: AffectedPod[] = [];
   for (const pod of pods) {
     if (pod.status?.phase !== 'Running' || pod.metadata.deletionTimestamp) continue;
+    if (!onNodes.has(pod.spec?.nodeName || '')) continue;
     let status: Array<{ name?: string }> = [];
     try {
       status = JSON.parse(pod.metadata.annotations?.[NETWORK_STATUS] || '[]');
