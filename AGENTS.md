@@ -10,19 +10,19 @@ This repository is an OCT extension. Build and release it as the guide says: **[
 
 - **Shape:** plugin-only. The page does its work in the browser with the signed-in user's own permissions (console SDK); no backend, no companions.
 - **Catalog entry:** oct-storefront `catalog/tools/oct-network-bridge.yaml`. After editing it, run `python3 scripts/gen-catalog.py` there; `catalog/community.yaml` is generated from the tool files and never edited by hand.
-- **Current release model:** plugin-only rows (no manifest of their own). The storefront installs them from its bundled plugin manifest, `catalog/deploy/oct-network-bridge.yaml` (`deploy/install.yaml` here is the same file), and sets the row's image on the plugin Deployment. A release is the two image tags, the `v<x.y.z>` tag and a catalog pull request with two rows ([guide, 3.7](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#37-release-images-bundle-tag-catalog-pull-request)); in that pull request also bump the plugin image in `catalog/deploy/oct-network-bridge.yaml`, which `scripts/validate-catalog.sh` checks against the newest row. No storefront release is needed. A change to the manifests themselves (not only the image) changes that file, and reaches clusters only with a storefront release.
+- **Current release model: module-owned bundle, since 1.3.1.** Each release publishes a digest-pinned `deploy/bundle.yaml`, rendered from `deploy/install.yaml`, at its `v<x.y.z>` tag, and the catalog rows pin it by `deployURL` and `deploySHA256`. A release needs a catalog pull request but no storefront release ("Releasing" below). The storefront's `catalog/deploy/oct-network-bridge.yaml` is frozen at 1.3.0, which the older rows still install from: never regenerate it or bump its image.
 
 ## Identifiers
 
 | | Value |
 | --- | --- |
 | Plugin ID / ConsolePlugin / `package.json` `consolePlugin.name` | **`oct-network-bridge`** |
-| Image | `quay.io/openshift-community-tools/oct-network-bridge:1.3.0-ocp4.22` (`<semver>-ocp<major.minor>`) |
+| Image | `quay.io/openshift-community-tools/oct-network-bridge:1.3.1-ocp4.22` (`<semver>-ocp<major.minor>`) |
 | i18n | `plugin__oct-network-bridge` |
 
 Display name is **Network Bridge**. No PVC or discovery sidecar.
 
-**Current version:** `1.3.0` (package.json / consolePlugin.version).
+**Current version:** `1.3.1` (package.json / consolePlugin.version).
 
 **Shared NICs:** adding a NIC to a bridge, or removing it from one, makes NetworkManager re-activate the NIC on each node: its VLAN interfaces are torn down and rebuilt (br-ex on `bond0.<vlan>`, ODF Multus VLANs), and the macvlan/ipvlan interfaces inside pods vanish until those pods restart. `portUses()` detects VLAN children, br-ex membership and macvlan/ipvlan/host-device NADs on the NIC or its VLANs. Create blocks a shared whole-NIC port unless the user picks a VLAN interface (recommended: only the new `<nic>.<vlan>` is created) or confirms the override; a VLAN tag whose interface already exists is blocked. Remove asks for the same confirmation. After a confirmed change the page offers **Restart affected pods** (`src/utils/pod-restart.ts`: only pods on the reconfigured nodes, one at a time, Ceph mons first, waiting for each owner to be Ready). Policies written by the tool use `maxUnavailable: 1`.
 
@@ -78,7 +78,7 @@ MCPs are watched cluster-wide. `buildMcpNicGroups` fingerprints physical NIC nam
 Two axes in the catalog: git tag **`v1.x.x`** (semver) and optional branch **`ocp-X.Y`** when PatternFly or APIs diverge. Image tags **always** `<semver>-ocp<major.minor>` (e.g. `1.0.0-ocp4.22`). Storefront Add installs the newest stable semver compatible with the cluster; Update is explicit; one ConsolePlugin name runs one version.
 
 - Git: `main` tracks the newest supported minor (currently **4.22**). Optional `ocp-4.22`, `ocp-4.21`.
-- Images: `oct-network-bridge:1.3.0-ocp4.22` and `:1.3.0-ocp4.21`. **Always publish both** OpenShift minor tags (same digest if bits match). Catalog `versions[].image` must be the combined tag.
+- Images: `oct-network-bridge:1.3.1-ocp4.22` and `:1.3.1-ocp4.21`. **Always publish both** OpenShift minor tags (same digest if bits match). Catalog `versions[].image` must be the combined tag.
 - PatternFly 6 on 4.22; do not mix PF majors on one branch.
 
 ## Navigation (React Router v6 via v5-compat)
@@ -110,6 +110,35 @@ Do **not** change unless you are deliberately migrating a live cluster:
 - Route `/community-tools/network/bridge`
 - Bridge create/remove and NMState proxy behavior
 - Plugin ID `oct-network-bridge`
+
+## Releasing
+
+From 1.3.1 on, Network Bridge is a **module-owned release**: this repository publishes its own install bundle, `deploy/bundle.yaml`, at its `v<version>` tag, and the storefront catalog rows point at that commit. **A release needs no storefront release:** no storefront version bump, image or tag, only a catalog pull request with the new rows. The steps follow the guide, [3.7](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#37-release-images-bundle-tag-catalog-pull-request); the storefront side is in its AGENTS.md ("Module-owned bundles").
+
+- **The bundle:** `deploy/bundle.yaml` is generated by the storefront's `scripts/render-module-bundle.sh` from `deploy/install.yaml`. It pins every container image to `tag@sha256` (the lookup is anonymous, so it also proves the images are public). Never edit it by hand: change the manifests and render again at the next release. Between releases it stays at the last release, while `deploy/` on `main` may move ahead.
+- **The rows** (one per OpenShift minor) keep the plain combined tag in `image` and add `gitRef: v<version>`, `deployURL` (the raw GitHub URL of `deploy/bundle.yaml` at the 40-hex commit the tag names), `deploySHA256` (the file's sha256) and `minStorefront: "1.7.0"`. Both rows share the bundle, so the `-ocp4.21` and `-ocp4.22` plugin tags must be the same build (the render script refuses otherwise).
+- **The storefront's copy is frozen:** its `catalog/deploy/oct-network-bridge.yaml` stays at 1.3.0, which the older rows still install from. Never regenerate it or bump its image.
+- **A published release never changes:** never move a tag and never change a published row; fix a mistake with a new version.
+- **Module CI** (the `module-bundle` job in `.github/workflows/ci.yml`, the storefront's reusable `module-bundle.yml`; the guide's [4.1](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#41-without-a-cluster)): on every pull request it checks `deploy/` against `spec.security` in the storefront's `catalog/tools/oct-network-bridge.yaml` and the module rules, so a change beyond the declaration fails here, not in the catalog pull request. If the tool really needs more, widen `spec.security` in a storefront catalog pull request first, then rerun. On a `v*` tag it also checks the release bundle (committed, pinned, public, the tag's version, no drift from its sources) and puts its sha256 and the catalog rows in the job summary. Locally, from a storefront checkout: `yarn check-module --tool oct-network-bridge --module <this repository>` (add `--tag v<x.y.z>` with the tag checked out).
+
+**Steps (maintainers):**
+
+1. **Bump** the version: `package.json` in both places, the plugin image in `deploy/install.yaml`, README and this file.
+2. **Publish images:** `oct-network-bridge:<version>-ocp4.22` and `-ocp4.21` on one digest, public. Never overwrite a published tag.
+3. **Render** from a clean checkout (needs git, Python 3 with PyYAML and `skopeo`; no credentials):
+
+   ```bash
+   <storefront>/scripts/render-module-bundle.sh --tool oct-network-bridge --version <x.y.z> \
+     deploy/install.yaml
+   ```
+
+   It writes `deploy/bundle.yaml` and prints its sha256. It never builds, pushes, commits or tags.
+4. **Commit** `deploy/bundle.yaml` alone, open a pull request and squash-merge it.
+5. **Tag** `v<x.y.z>` (annotated) on the squash commit and push the tag. Never create a branch with that name. Module CI runs on the tag and must pass; its summary shows the sha256 and the rows.
+6. **Render again** with the same command, with `main` checked out at that commit: it prints the two catalog rows.
+7. **Catalog pull request** in the storefront, from the checkout you rendered with: add the rows at the top of `versions` in `catalog/tools/oct-network-bridge.yaml` (keep the older rows), run `python3 scripts/gen-catalog.py`, `yarn security-check --strict --local-bundles`, `scripts/validate-catalog.sh` and `yarn verify` (guide, 3.7, step 7). Then a maintainer seeds the public API; clusters on storefront 1.7.0 or later see the release within their one-hour sync.
+
+**Limits of the storefront's apply engine** for anything in the bundle: never change an existing binding's `roleRef` or a Deployment's selector, use only kinds the storefront can apply, and put nothing in a namespace a cluster may lack. On update the bundle wins, except for the guide's preserve list ([section 5](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#5-updating-an-existing-extension)); objects a release drops stay on clusters.
 
 ## Verify
 
