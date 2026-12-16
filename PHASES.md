@@ -1,6 +1,6 @@
 # oct-network-bridge — Implementation Phases
 
-- [x] Phase 1: Scaffold (package.json, webpack, Containerfile, nginx, console-extensions, deploy/, .cursor/rules, AGENTS.md, README)
+- [x] Phase 1: Scaffold (package.json, webpack, Containerfile, nginx, console-extensions, deploy/, AGENTS.md, README)
 - [x] Phase 2: K8s models (NNS, NNCP, NNCE, MCP models in k8s-resources.ts)
 - [x] Phase 3: NIC discovery (read NNS, group by MCP, detect existing bridges)
 - [x] Phase 4: Bridge form UI (bridge type toggle, port selector, VLAN tag option, bridge options, name, IP config, node selector)

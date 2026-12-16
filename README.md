@@ -43,7 +43,7 @@ Deploy: edit the image in `deploy/install.yaml`, `oc apply -f deploy/install.yam
 
 See [CONTRIBUTING.md](CONTRIBUTING.md): setup, `yarn verify`, testing on your own cluster, the project rules and what maintainers do at release.
 
-Do **not** hardcode environment-specific values (VLAN IDs, CIDRs, lab bridge names, StorageClasses, hostnames). The UI reads live NMState; the user supplies the bridge config. Agents: `.cursor/rules/oct-no-env-hardcoding.mdc`.
+Do **not** hardcode environment-specific values (VLAN IDs, CIDRs, lab bridge names, StorageClasses, hostnames). The UI reads live NMState; the user supplies the bridge config. See the guide's rule ([8.6](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#86-no-environment-hardcoding)).
 
 ## NMState
 
